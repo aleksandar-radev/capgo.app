@@ -1,4 +1,5 @@
 import type { Buffer } from 'node:buffer'
+import type { CurrentBundleResponse } from '../api/channels'
 import type { CapacitorConfig } from '../config'
 import type { UploadBundleResult } from '../schemas/bundle'
 import type { AppVersionInsert, ChannelRow } from '../types/api'
@@ -216,7 +217,7 @@ async function checkNotifyAppReady(options: OptionsUpload, path: string, interac
   }
 }
 
-async function verifyCompatibility(apikey: string, pm: pmType, options: OptionsUpload, channel: string, appid: string, bundle: string, orgId: string) {
+async function verifyCompatibility(apikey: string, pm: pmType, options: OptionsUpload, channel: string, appid: string, bundle: string, orgId: string, currentBundle?: CurrentBundleResponse) {
   // Check compatibility here
   const ignoreMetadataCheck = options.ignoreMetadataCheck
   const autoMinUpdateVersion = options.autoMinUpdateVersion
@@ -229,6 +230,7 @@ async function verifyCompatibility(apikey: string, pm: pmType, options: OptionsU
       { apikey, ...cliHost },
       appid,
       channel,
+      currentBundle,
     )
   }
   catch (error) {
@@ -432,6 +434,7 @@ async function getChannelsToAssignAfterChecksumCheck(
   currentChecksum: string,
   httpOptions?: { apiHost?: string },
   contentKey: (checksum: string) => string = checksum => checksum,
+  currentBundles?: Map<string, CurrentBundleResponse>,
 ): Promise<string[]> {
   const remoteChecksums = new Map<string, string | null>()
   const currentContent = contentKey(currentChecksum)
@@ -439,7 +442,7 @@ async function getChannelsToAssignAfterChecksumCheck(
   for (const targetChannel of channels) {
     const s = getUploadReporter().spinner()
     s.start(`Checking bundle checksum compatibility with channel ${targetChannel}`)
-    const remoteChecksum = await getRemoteChecksums(apikey, appid, targetChannel, httpOptions)
+    const remoteChecksum = await getRemoteChecksums(apikey, appid, targetChannel, httpOptions, currentBundles)
     remoteChecksums.set(targetChannel, remoteChecksum)
 
     if (!remoteChecksum) {
@@ -961,18 +964,49 @@ async function deleteLinkedBundleOnUpload(
   log.info(`Linked bundle ${version.name} deleted`)
 }
 
+type ChannelRows = Awaited<ReturnType<typeof fetchCliChannels>>
+
+/** Channels read ahead per upload; a longer `--channel` list reads the rest one by one. */
+const MAX_TARGETS_AHEAD = 5
+
+/**
+ * Reads a target channel and its promote permission while the checksum and compatibility checks run.
+ * Only a found channel with the permission granted is returned: for anything else the normal step
+ * asks again and reports the refusal itself. Never rejects, and stops with the upload (`signal`).
+ */
+async function readTargetAhead(client: CapgoClientType, appid: string, channel: string, signal: AbortSignal): Promise<ChannelRows | undefined> {
+  // Not instrumented: a read dropped with the upload is not a failed API call.
+  const target = { apikey: client.apikey, apiHost: client.apiHost, instrument: false, signal }
+  try {
+    const query = new URLSearchParams({ app_id: appid, name: channel })
+    const { data: rows } = await invokeCapgoCliApi<ChannelRows>(`private/cli/channels?${query}`, { ...target, method: 'GET', body: undefined })
+    const channelId = Array.isArray(rows) ? rows.find(row => row.name === channel)?.id : undefined
+    if (!rows || !channelId)
+      return undefined
+    const { data } = await invokeCapgoCliApi<{ permissions?: Record<string, boolean> }>('private/cli/permissions', {
+      ...target,
+      body: { permissions: ['channel.promote_bundle'], app_id: appid, channel_id: channelId },
+    })
+    return data?.permissions?.['channel.promote_bundle'] === true ? rows : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
 async function findUploadTargetChannel(
   apikey: string,
   appid: string,
   channel: string,
   failOnError = true,
   httpOptions?: { apiHost?: string },
+  knownRows?: ChannelRows,
 ): Promise<UploadTargetChannel | null> {
   // Caller-key read: upload keys with channel.promote_bundle / app.create_channel
   // do not necessarily have app.read_channels (required by GET /channel).
-  let rows: Awaited<ReturnType<typeof fetchCliChannels>>
+  let rows: ChannelRows
   try {
-    rows = await fetchCliChannels({ apikey, apiHost: httpOptions?.apiHost }, appid, channel)
+    rows = knownRows ?? await fetchCliChannels({ apikey, apiHost: httpOptions?.apiHost }, appid, channel)
   }
   catch (error) {
     if (failOnError)
@@ -1005,16 +1039,18 @@ async function preflightRequiredChannelAssignments(
   rolloutPercentageBps?: number,
   rolloutAdvance = false,
   httpOptions?: { apiHost?: string },
+  targetsAhead?: Map<string, Promise<ChannelRows | undefined>>,
 ): Promise<Map<string, UploadTargetChannel | null>> {
   const uploadTargetChannels = new Map<string, UploadTargetChannel | null>()
   const assignsRollout = rolloutPercentageBps != null || rolloutAdvance
 
   for (const channel of new Set(channels)) {
-    const targetChannel = await findUploadTargetChannel(apikey, appid, channel, true, httpOptions)
+    const promotableRows = await targetsAhead?.get(channel)
+    const targetChannel = await findUploadTargetChannel(apikey, appid, channel, true, httpOptions, promotableRows)
 
     if (targetChannel) {
       uploadTargetChannels.set(channel, targetChannel)
-      const canPromoteTargetChannel = await hasCliPermission(client, apikey, 'channel.promote_bundle', { appId: appid, channelId: targetChannel.id })
+      const canPromoteTargetChannel = !!promotableRows || await hasCliPermission(client, apikey, 'channel.promote_bundle', { appId: appid, channelId: targetChannel.id })
       if (!canPromoteTargetChannel)
         uploadFail('Cannot set channel because this API key lacks channel.promote_bundle for the target channel')
 
@@ -1330,10 +1366,12 @@ export async function uploadBundleInternal(preAppid: string, options: OptionsUpl
     if (!silent)
       getUploadReporter().intro(`Uploading with CLI version ${pack.version}`)
     const updateCheck = startUpdateCheck(getUploadReporter())
+    const ended = new AbortController()
     try {
-      return await uploadBundleInternalWithReporter(preAppid, options, silent, payloadCaches, updateCheck.report)
+      return await uploadBundleInternalWithReporter(preAppid, options, silent, payloadCaches, updateCheck.report, ended.signal)
     }
     finally {
+      ended.abort()
       updateCheck.report()
       updateCheck.stop()
       await Promise.all([...payloadCaches].map(cache => cache.dispose()))
@@ -1341,7 +1379,7 @@ export async function uploadBundleInternal(preAppid: string, options: OptionsUpl
   })
 }
 
-async function uploadBundleInternalWithReporter(preAppid: string, options: OptionsUpload, silent: boolean, payloadCaches: Set<ManifestPayloadCache>, reportUpdate: () => void): Promise<UploadBundleResult> {
+async function uploadBundleInternalWithReporter(preAppid: string, options: OptionsUpload, silent: boolean, payloadCaches: Set<ManifestPayloadCache>, reportUpdate: () => void, ended: AbortSignal): Promise<UploadBundleResult> {
   let sessionKey: Buffer | undefined
   const pm = getPMAndCommand()
   const s3UploadConfig = resolveS3UploadConfig(options)
@@ -1571,6 +1609,9 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
     uploadFail(`External link should should start with "https://" current is "${options.external}"`)
   }
 
+  const currentBundles = new Map<string, CurrentBundleResponse>()
+  const targetsAhead = new Map<string, Promise<ChannelRows | undefined>>()
+
   let zipped: Buffer | null = null
   let finalKeyData = ''
   let preparedBundle: Awaited<ReturnType<typeof prepareBundleFile>> | undefined
@@ -1593,6 +1634,11 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
       log.info(`  - IV Session Key: ${preparedBundle.ivSessionKey ? 'present' : 'none'}`)
       log.info(`  - Key ID: ${preparedBundle.keyId || 'none'}`)
     }
+    // A rollout is decided from the channel's current values, so it keeps reading them last.
+    if (rolloutPercentageBps == null && !options.rolloutAdvance) {
+      for (const channel of channels.slice(0, MAX_TARGETS_AHEAD))
+        targetsAhead.set(channel, readTargetAhead(client, appid, channel, ended))
+    }
     const shouldCheckChecksum = !options.ignoreChecksumCheck && rolloutPercentageBps == null && !options.rolloutAdvance
     if (shouldCheckChecksum) {
       if (options.verbose)
@@ -1602,7 +1648,7 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
       const contentKey = signingKey
         ? (checksum: string) => signedChecksumContentKey(checksum, signingKey)
         : undefined
-      channelsToAssign = await getChannelsToAssignAfterChecksumCheck(apikey, appid, channels, preparedBundle.checksum, options, contentKey)
+      channelsToAssign = await getChannelsToAssignAfterChecksumCheck(apikey, appid, channels, preparedBundle.checksum, options, contentKey, currentBundles)
       if (options.verbose)
         log.info(`[Verbose] Checksum is unique or already satisfied across target channels`)
     }
@@ -1614,7 +1660,7 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
 
   const compatibilityResults = [] as Array<Awaited<ReturnType<typeof verifyCompatibility>> & { channel: string }>
   for (const targetChannel of channelsToAssign) {
-    const compatibilityResult = await verifyCompatibility(apikey, pm, options, targetChannel, appid, bundle, orgId)
+    const compatibilityResult = await verifyCompatibility(apikey, pm, options, targetChannel, appid, bundle, orgId, currentBundles.get(targetChannel))
     compatibilityResults.push({ channel: targetChannel, ...compatibilityResult })
   }
 
@@ -1701,8 +1747,9 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
     log.warn('Please make sure you want to do this, if you are not sure, please do not use this option.')
   }
   const channelAssignmentRequired = channelsToAssign.length > 0
+  // An incompatible bundle can wait on a prompt for minutes: read the channels again after it.
   const uploadTargetChannels = channelAssignmentRequired
-    ? await preflightRequiredChannelAssignments(client, apikey, appid, channelsToAssign, !!options.selfAssign, rolloutPercentageBps, !!options.rolloutAdvance, options)
+    ? await preflightRequiredChannelAssignments(client, apikey, appid, channelsToAssign, !!options.selfAssign, rolloutPercentageBps, !!options.rolloutAdvance, options, incompatible ? undefined : targetsAhead)
     : new Map<string, UploadTargetChannel | null>()
   const versionData = {
     name: bundle,
@@ -2117,7 +2164,7 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
   if (options.verbose)
     log.info(`[Verbose] Sending upload event...`)
 
-  await sendEvent(apikey, {
+  const uploadedEvent = sendEvent(apikey, {
     channel: 'app',
     event: 'App Uploaded',
     org_id: orgId,
@@ -2133,7 +2180,7 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
     }),
   }, options.verbose)
 
-  await sendEvent(apikey, {
+  const consoleEvent = sendEvent(apikey, {
     channel: 'app',
     event: 'Bundle Uploaded',
     org_id: orgId,
@@ -2144,6 +2191,7 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
     },
     notifyConsole: true,
   }).catch(() => {})
+  await Promise.all([uploadedEvent, consoleEvent])
 
   // Record every incompatible upload in PostHog (`Bundle Incompatible`). The
   // channel_overwritten flag lets the backend gate the org-member email to
