@@ -6,7 +6,7 @@ import { i18n } from '~/modules/i18n'
 import { getAffonsoReferral, getDatafastAttribution } from '~/services/attributionCookies'
 import { invokeCapgoApi } from '~/services/capgoApi'
 import { FunctionsHttpError } from '~/services/consoleClient'
-import { getFormatLocale } from '~/services/formatLocale'
+import { getFormatLocale, getNumberFormatter } from '~/services/formatLocale'
 import { stripeAmountToMajorUnits } from '../../backend/functions/shared/stripe-amount.ts'
 
 interface CheckoutSessionResponse {
@@ -514,11 +514,12 @@ export async function payOpenInvoice(orgId: string): Promise<PayInvoiceResult> {
 
 export function formatStripeAmount(amount: number, currency: string) {
   const value = stripeAmountToMajorUnits(amount, currency)
+  const code = currency.toUpperCase()
   try {
-    return new Intl.NumberFormat(getFormatLocale(), { style: 'currency', currency: currency.toUpperCase() }).format(value)
+    return getNumberFormatter(getFormatLocale(), { style: 'currency', currency: code }).format(value)
   }
   catch {
-    return `${value} ${currency.toUpperCase()}`
+    return `${value} ${code}`
   }
 }
 
