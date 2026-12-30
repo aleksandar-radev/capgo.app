@@ -1,6 +1,7 @@
 -- Zero-downtime production index rollout for migrations
--- 20261225120000_optimize_top_postgres_queries.sql and
--- 20261229171500_fix_channel_devices_normalized_index.sql.
+-- 20261225120000_optimize_top_postgres_queries.sql,
+-- 20261229171500_fix_channel_devices_normalized_index.sql, and
+-- 20261230121000_drop_dead_onboarding_idx_and_email_indexes.sql.
 -- Those migrations skip building these indexes inline on large production tables so automated
 -- release deploys never take a write-blocking lock.
 --
@@ -40,7 +41,9 @@ WHERE n.nspname = 'public'
     'idx_devices_app_onboarding_signals_updated_at',
     'idx_daily_version_app_id_date_installed',
     'idx_channel_devices_normalized_device_id_app',
-    'idx_channel_devices_app_normalized_device_id'
+    'idx_channel_devices_app_normalized_device_id',
+    'idx_orgs_lower_management_email',
+    'idx_users_lower_email'
   )
 ORDER BY c.relname
 \gexec
@@ -65,7 +68,12 @@ FROM (
     -- Query #9: functional index for case/whitespace-normalized channel_devices override deletes.
     -- Leading normalized expression avoids stealing exact-match (app_id, device_id) SELECT queries.
     (5, 'idx_channel_devices_normalized_device_id_app',
-      $idx$CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_devices_normalized_device_id_app ON public.channel_devices USING btree (pg_catalog.lower(pg_catalog.btrim(device_id, E' \t\r\n')), app_id);$idx$)
+      $idx$CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_devices_normalized_device_id_app ON public.channel_devices USING btree (pg_catalog.lower(pg_catalog.btrim(device_id, E' \t\r\n')), app_id);$idx$),
+    -- Case-insensitive email lookups on public.orgs and public.users.
+    (6, 'idx_orgs_lower_management_email',
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orgs_lower_management_email ON public.orgs USING btree (pg_catalog.lower(management_email));'),
+    (7, 'idx_users_lower_email',
+      'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_lower_email ON public.users USING btree (pg_catalog.lower(email::text));')
 ) AS items(ord, index_name, sql_stmt)
 WHERE NOT EXISTS (
   SELECT 1
@@ -80,24 +88,34 @@ ORDER BY items.ord
 \gexec
 
 -- Guarded ANALYZE: keep the outer guard catalog-only so completed rollouts take zero locks
--- on public.channel_devices. Only when the expression index is valid and missing pg_stats
+-- on expression-indexed tables. Only when an expression index is valid and missing pg_stats
 -- do we emit the DO block to check non-emptiness and run ANALYZE.
-SELECT $do$DO $an$ BEGIN IF EXISTS (SELECT 1 FROM public.channel_devices LIMIT 1) THEN ANALYZE public.channel_devices; END IF; END $an$;$do$
+SELECT pg_catalog.format(
+  $do$DO $an$ BEGIN IF EXISTS (SELECT 1 FROM public.%1$I LIMIT 1) THEN ANALYZE public.%1$I; END IF; END $an$;$do$,
+  expr_idx.table_name
+)
+FROM (
+  VALUES
+    (1, 'channel_devices', 'idx_channel_devices_normalized_device_id_app'),
+    (2, 'orgs', 'idx_orgs_lower_management_email'),
+    (3, 'users', 'idx_users_lower_email')
+) AS expr_idx(ord, table_name, index_name)
 WHERE EXISTS (
   SELECT 1
   FROM pg_catalog.pg_index AS i
   JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
   JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
   WHERE n.nspname = 'public'
-    AND c.relname = 'idx_channel_devices_normalized_device_id_app'
+    AND c.relname = expr_idx.index_name
     AND i.indisvalid
 )
 AND NOT EXISTS (
   SELECT 1
   FROM pg_catalog.pg_stats
   WHERE schemaname = 'public'
-    AND tablename = 'idx_channel_devices_normalized_device_id_app'
+    AND tablename = expr_idx.index_name
 )
+ORDER BY expr_idx.ord
 \gexec
 
 -- Guarded cleanup: drop superseded indexes only when their replacement exists and is valid.
@@ -125,6 +143,18 @@ AND EXISTS (
     AND c.relname = pairs.old_idx
 )
 ORDER BY pairs.old_idx
+\gexec
+
+-- Guarded drop of dead indexes with no replacement (zero table lock on steady-state deploys).
+SELECT 'DROP INDEX CONCURRENTLY IF EXISTS public.app_onboarding_refresh_schedule_idx;'
+WHERE EXISTS (
+  SELECT 1
+  FROM pg_catalog.pg_class AS c
+  JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public'
+    AND c.relkind = 'i'
+    AND c.relname = 'app_onboarding_refresh_schedule_idx'
+)
 \gexec
 
 SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended('capgo:top_queries_concurrent_indexes', 0));
