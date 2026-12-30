@@ -42,6 +42,9 @@ interface BuilderStatusResponse {
 const STALE_THRESHOLD_MINUTES = 5
 const ORPHAN_THRESHOLD_HOURS = 1
 const BATCH_LIMIT = 500
+// The `finished_only` tick (every 2 minutes) only records builds the builder reports as finished.
+const FINISHED_ONLY_STALE_MS = 45 * 1000
+const FINISHED_ONLY_BUILDER_TIMEOUT_MS = 10 * 1000
 
 const MISSING_BUILDER_JOB_ERROR = 'Build job no longer exists in builder'
 
@@ -118,28 +121,41 @@ app.post('/', middlewareAPISecret, async (c) => {
     return c.json(BRES)
   }
 
+  const body = await c.req.json<{ finished_only?: boolean } | null>().catch(() => null)
+  const finishedOnly = body?.finished_only === true
+
   const pg = await getPgClient(c)
   try {
-    return await reconcileBuilds(c, pg, builderUrl, builderApiKey)
+    return await reconcileBuilds(c, pg, builderUrl, builderApiKey, finishedOnly)
   }
   finally {
     closeClient(c, pg)
   }
 })
 
-async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<ReturnType<typeof getPgClient>>, builderUrl: string, builderApiKey: string) {
+async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<ReturnType<typeof getPgClient>>, builderUrl: string, builderApiKey: string, finishedOnly: boolean) {
   const startTime = Date.now()
   let reconciled = 0
   let timedOut = 0
   let orphaned = 0
   let missing = 0
   let errors = 0
+  const orphanCutoff = startTime - ORPHAN_THRESHOLD_HOURS * 60 * 60 * 1000
+  const staleMs = finishedOnly ? FINISHED_ONLY_STALE_MS : STALE_THRESHOLD_MINUTES * 60 * 1000
 
   let staleBuilds: StaleBuild[]
   try {
     staleBuilds = await buildRequestsRef.extend(
       where`${buildRequestsRef.$status} <> ALL(${[...TERMINAL_BUILD_STATUSES]})`,
-      where`${buildRequestsRef.$updated_at} < ${new Date(Date.now() - STALE_THRESHOLD_MINUTES * 60 * 1000).toISOString()}`,
+      where`${buildRequestsRef.$updated_at} < ${new Date(startTime - staleMs).toISOString()}`,
+      // Started builds only, for their first hour: `pending` holds no concurrency slot, and the
+      // full tick keeps asking about older ones, so no build is asked about every 2 minutes forever.
+      ...(finishedOnly
+        ? [
+            where`${buildRequestsRef.$status} <> ${'pending'}`,
+            where`${buildRequestsRef.$created_at} > ${new Date(orphanCutoff).toISOString()}`,
+          ]
+        : []),
       orderBy`${buildRequestsRef.$updated_at} ASC`,
       limit(BATCH_LIMIT),
     ).run(pg)
@@ -156,7 +172,6 @@ async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<R
 
   cloudlog({ requestId: c.get('requestId'), message: `Found ${staleBuilds.length} stale builds to reconcile` })
 
-  const orphanCutoff = Date.now() - ORPHAN_THRESHOLD_HOURS * 60 * 60 * 1000
   const orphanBuilds = staleBuilds.filter(b => !b.builder_job_id && new Date(b.created_at).getTime() < orphanCutoff)
   const builderBuilds = staleBuilds.filter(b => !!b.builder_job_id)
 
@@ -223,11 +238,18 @@ async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<R
       await persistBuilderBuildOutcome(c, { appId: build.app_id, platform: build.platform, status: BUILD_TIMEOUT_STATUS })
   }
 
+  // A slow builder must not keep this tick running into the next ones: give up, the next tick asks again.
+  const builderTimeout = new AbortController()
+  const builderTimeoutId = finishedOnly
+    ? setTimeout(() => builderTimeout.abort(), FINISHED_ONLY_BUILDER_TIMEOUT_MS)
+    : undefined
+
   const builderResults = await Promise.allSettled(
     builderBuilds.map(async (build) => {
       const response = await fetch(`${builderUrl}/jobs/${build.builder_job_id}`, {
         method: 'GET',
         headers: { 'x-api-key': builderApiKey },
+        signal: builderTimeout.signal,
       })
 
       if (!response.ok) {
@@ -241,6 +263,10 @@ async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<R
 
       const builderJob = await response.json() as BuilderStatusResponse
       const jobStatus = builderJob.job.status
+      // Not finished: leave the row alone, so the full tick still sees it and applies the
+      // build timeout exactly as if this tick did not exist.
+      if (finishedOnly && !isTerminalBuildStatus(jobStatus))
+        return
       const appTimeout = appTimeouts.get(build.app_id)
       const timeoutSeconds = normalizeBuildTimeoutSeconds(appTimeout?.timeoutSeconds)
       const runtimeSeconds = calculateBuildRuntimeSeconds(builderJob.job.started_at, builderJob.job.completed_at)
@@ -373,6 +399,7 @@ async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<R
       // advanced this row and emitted — skip to avoid double-firing.
     }),
   )
+  clearTimeout(builderTimeoutId)
 
   for (let i = 0; i < builderResults.length; i++) {
     if (builderResults[i].status === 'fulfilled') {
@@ -387,6 +414,7 @@ async function reconcileBuilds(c: Context<MiddlewareKeyVariables>, pg: Awaited<R
   cloudlog({
     requestId: c.get('requestId'),
     message: 'Build status reconciliation completed',
+    finished_only: finishedOnly,
     duration_ms: Date.now() - startTime,
     total: staleBuilds.length,
     reconciled,
