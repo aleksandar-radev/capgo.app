@@ -216,7 +216,16 @@ async function checkNotifyAppReady(options: OptionsUpload, path: string, interac
   }
 }
 
-async function verifyCompatibility(apikey: string, pm: pmType, options: OptionsUpload, channel: string, appid: string, bundle: string, orgId: string) {
+async function verifyCompatibility(
+  apikey: string,
+  pm: pmType,
+  options: OptionsUpload,
+  channel: string,
+  appid: string,
+  bundle: string,
+  orgId: string,
+  getCachedLocalDependencies?: () => Promise<Awaited<ReturnType<typeof getLocalDependencies>>>,
+) {
   // Check compatibility here
   const ignoreMetadataCheck = options.ignoreMetadataCheck
   const autoMinUpdateVersion = options.autoMinUpdateVersion
@@ -249,10 +258,11 @@ async function verifyCompatibility(apikey: string, pm: pmType, options: OptionsU
   if (channelData?.version && channelData.version.native_packages != null && !ignoreMetadataCheck) {
     const spinner = getUploadReporter().spinner()
     spinner.start(`Checking bundle compatibility with channel ${channel}`)
+    const resolvedLocalDependencies = getCachedLocalDependencies ? await getCachedLocalDependencies() : undefined
     const {
       finalCompatibility: finalCompatibilityWithChannel,
       localDependencies: localDependenciesWithChannel,
-    } = await checkCompatibilityCloud(apikey, appid, channel, options.packageJson, options.nodeModules, cliHost, channelData.version.native_packages)
+    } = await checkCompatibilityCloud(apikey, appid, channel, options.packageJson, options.nodeModules, cliHost, channelData.version.native_packages, resolvedLocalDependencies)
 
     finalCompatibility = finalCompatibilityWithChannel
     localDependencies = localDependenciesWithChannel
@@ -290,7 +300,9 @@ async function verifyCompatibility(apikey: string, pm: pmType, options: OptionsU
   }
   else if (!ignoreMetadataCheck) {
     log.warn(`Channel ${channel} is new or it's your first upload with compatibility check, it will be ignored this time`)
-    localDependencies = await getLocalDependencies(options.packageJson, options.nodeModules)
+    localDependencies = getCachedLocalDependencies
+      ? await getCachedLocalDependencies()
+      : await getLocalDependencies(options.packageJson, options.nodeModules)
 
     if (autoMinUpdateVersion) {
       minUpdateVersion = bundle
@@ -1613,8 +1625,13 @@ async function uploadBundleInternalWithReporter(preAppid: string, options: Optio
     log.info(`[Verbose] Checking compatibility with channel${channelsToAssign.length > 1 ? 's' : ''} ${assignmentChannelLabel}...`)
 
   const compatibilityResults = [] as Array<Awaited<ReturnType<typeof verifyCompatibility>> & { channel: string }>
+  let cachedLocalDependenciesPromise: Promise<Awaited<ReturnType<typeof getLocalDependencies>>> | undefined
+  const getCachedLocalDependencies = () => {
+    cachedLocalDependenciesPromise ??= getLocalDependencies(options.packageJson, options.nodeModules)
+    return cachedLocalDependenciesPromise
+  }
   for (const targetChannel of channelsToAssign) {
-    const compatibilityResult = await verifyCompatibility(apikey, pm, options, targetChannel, appid, bundle, orgId)
+    const compatibilityResult = await verifyCompatibility(apikey, pm, options, targetChannel, appid, bundle, orgId, getCachedLocalDependencies)
     compatibilityResults.push({ channel: targetChannel, ...compatibilityResult })
   }
 
