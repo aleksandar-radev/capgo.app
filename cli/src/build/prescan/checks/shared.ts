@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { getPlatformDirFromCapacitorConfig } from '../../platform-paths'
+import { findSignableTargets, readPbxproj } from '../../pbxproj-parser'
 import { gradleApplicationId, readTextIfExists } from '../gradle'
 
 /** dependencies that are capacitor plugins (heuristic: @capacitor/* minus tooling, plus capacitor-* community names) */
@@ -141,7 +142,6 @@ export const bundleIdConsistency: PrescanCheck = {
       return []
     }
     // ios: compare against pbxproj signable targets
-    const { findSignableTargets, readPbxproj } = await import('../../pbxproj-parser')
     // readPbxproj expects the project root — it searches <root>/ios/*.xcodeproj
     // and one level deeper (Capacitor's ios/App/App.xcodeproj) itself.
     const pbx = readPbxproj(ctx.projectDir)

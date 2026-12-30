@@ -23,6 +23,7 @@ import type { Finding, PrescanCheck, ScanContext } from '../types'
 import { Buffer } from 'node:buffer'
 import forge from 'node-forge'
 import { validateServiceAccountJson } from '../../onboarding/android/service-account-validation.js'
+import { findSignableTargets, readPbxproj } from '../../pbxproj-parser'
 import { assertAscAccess } from '../../onboarding/apple-access.js'
 import { resolveEffectiveApplicationId } from '../gradle'
 import { willUploadToAppStore, willUploadToPlay } from '../upload-intent'
@@ -303,7 +304,6 @@ export function makeAscKeyAccess(asserter: AscAsserter): PrescanCheck {
 /** Resolve the project's iOS bundle id from the pbxproj signable targets. */
 async function pbxprojBundleId(ctx: ScanContext): Promise<string | undefined> {
   try {
-    const { findSignableTargets, readPbxproj } = await import('../../pbxproj-parser')
     const pbx = readPbxproj(ctx.projectDir)
     if (!pbx)
       return ctx.config?.appId ?? ctx.appId
