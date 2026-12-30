@@ -11,8 +11,6 @@
 #
 # Every variable: .env.example. Check: selfhost/test/e2e.sh.
 
-name: capgo
-
 x-restart: &restart
   restart: ${CAPGO_RESTART:-unless-stopped}
 
@@ -26,10 +24,6 @@ services:
     depends_on:
       workers:
         condition: service_healthy
-    ports:
-      - "${CAPGO_HTTP_PORT:-80}:80"
-      - "${CAPGO_HTTPS_PORT:-443}:443"
-      - "${CAPGO_HTTPS_PORT:-443}:443/udp"
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN in .env}
       ACME_EMAIL: ${ACME_EMAIL:-}
@@ -41,12 +35,6 @@ services:
     volumes:
       - proxy-data:/data
       - proxy-config:/config
-    networks:
-      default:
-        # The Workers call the stack's public URL (queue wakeups, plugin-state sync): inside the
-        # network the domain resolves straight to the proxy, whatever the host's DNS or NAT does.
-        aliases:
-          - ${DOMAIN}
 
   # The api (8787), plugin (8788) and files (8789) Workers in one workerd process
   # (docs/selfhost-workers.md).
