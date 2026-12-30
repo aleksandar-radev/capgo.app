@@ -82,7 +82,7 @@ export async function getBundleUrl(
     return gatedDownloadUrl(c, r2_path, query, await servingDownloadGrant(c), base)
   }
 
-  const url = new URL(c.req.url)
+  const url = new URL(c.env?.FILES_PUBLIC_URL || c.req.url)
   const finalPath = BASE_PATH
   const downloadUrl = includeDeviceId
     ? `${url.protocol}//${url.host}/${finalPath}/${r2_path}?key=${checksum}&device_id=${deviceId}`
@@ -101,7 +101,7 @@ export function getManifestUrl(c: Context, versionId: number, manifest: { file_n
   const gatedBase = servingRegionReaderEpoch ? enforcingDownloadBase(c) : null
   const includeDeviceId = !usesZoneBandwidth(c)
   try {
-    const url = new URL(c.req.url)
+    const url = new URL(c.env?.FILES_PUBLIC_URL || c.req.url)
     const finalPath = BASE_PATH
     const signKey = versionId
     const gatedQuery: Record<string, string> = includeDeviceId

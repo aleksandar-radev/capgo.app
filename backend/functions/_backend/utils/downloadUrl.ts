@@ -36,7 +36,7 @@ export async function getBundleUrl(
       cloudlogErr({ requestId: c.get('requestId'), message: 'getBundleUrl', error })
     }
   }
-  const url = new URL(c.req.url)
+  const url = new URL(c.env?.FILES_PUBLIC_URL || c.req.url)
   const finalPath = BASE_PATH
   const downloadUrl = `${url.protocol}//${url.host}/${finalPath}/${r2_path}?key=${checksum}&device_id=${deviceId}`
   return downloadUrl
@@ -48,7 +48,7 @@ export function getManifestUrl(c: Context, versionId: number, manifest: { file_n
   }
 
   try {
-    const url = new URL(c.req.url)
+    const url = new URL(c.env?.FILES_PUBLIC_URL || c.req.url)
     const finalPath = BASE_PATH
     const signKey = versionId
 
